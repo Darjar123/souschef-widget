@@ -10,13 +10,6 @@ import useSpeechRecognition from '../../hooks/useSpeechRecognition.js';
 
 const TABS = ['Steps', 'Ingredients', 'Ask AI'];
 
-/**
- * Main Cooking Widget component.
- *
- * @param {object}  config      Widget configuration (from builder or data-* attrs).
- * @param {object}  recipe      Recipe data (steps, ingredients, name).
- * @param {boolean} previewMode When true, renders inline (builder preview).
- */
 export default function CookingWidget({ config = {}, recipe, previewMode = false }) {
   const {
     primaryColor = '#f97316',
@@ -28,23 +21,22 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
     proxyUrl     = '',
   } = config;
 
-  const [open, setOpen]             = useState(previewMode);
-  const [tab, setTab]               = useState('Steps');
+  const [open, setOpen]               = useState(previewMode);
+  const [tab, setTab]                 = useState('Steps');
   const [currentStep, setCurrentStep] = useState(0);
-  const [isPlaying, setIsPlaying]   = useState(false);
+  const [isPlaying, setIsPlaying]     = useState(false);
 
   const tts = useSpeechSynthesis({ rate: speechRate, pitch: speechPitch, language });
 
-  // ── Refs so callbacks always read the latest values without stale closures ──
+  // ── Refs — always-current values usable inside callbacks without stale closures
   const recipeRef      = useRef(recipe);
   const isPlayingRef   = useRef(isPlaying);
   const currentStepRef = useRef(currentStep);
-  useEffect(() => { recipeRef.current    = recipe;      }, [recipe]);
-  useEffect(() => { isPlayingRef.current = isPlaying;   }, [isPlaying]);
+  useEffect(() => { recipeRef.current      = recipe;      }, [recipe]);
+  useEffect(() => { isPlayingRef.current   = isPlaying;   }, [isPlaying]);
   useEffect(() => { currentStepRef.current = currentStep; }, [currentStep]);
 
-  // ── Core speak function — index-based, no stale closures ────────────────────
-  // Declared with useRef so it can reference itself recursively in onEnd.
+  // ── Core speak function — index-based, drives auto-advance via onEnd ─────────
   const speakStepRef = useRef(null);
   speakStepRef.current = (index) => {
     const r = recipeRef.current;
@@ -52,9 +44,7 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
 
     tts.speak(r.steps[index], {
       onEnd: () => {
-        // Bail if paused/stopped between steps.
         if (!isPlayingRef.current) return;
-
         const next = index + 1;
         if (next < recipeRef.current.steps.length) {
           setCurrentStep(next);
@@ -77,7 +67,7 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
   }, []);
 
   const handlePause = useCallback(() => {
-    tts.pause();
+    tts.cancel();
     setIsPlaying(false);
     isPlayingRef.current = false;
   }, [tts]);
@@ -115,22 +105,23 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
   }, [tts]);
 
   const handleClose = useCallback(() => {
-    setOpen(false);
     tts.cancel();
+    setOpen(false);
     setIsPlaying(false);
     isPlayingRef.current = false;
   }, [tts]);
 
-  // ── Voice commands ────────────────────────────────────────────────────────────
+  // ── Voice command handler ─────────────────────────────────────────────────────
+  // Called for every matched final command. TTS is already stopped by
+  // onInstantStop before this fires for stop/pause/wake-word commands.
   const handleCommand = useCallback(({ cmd, payload }) => {
-    const r = recipeRef.current;
+    const r        = recipeRef.current;
     const wasPlaying = isPlayingRef.current;
 
-    // ── RULE: every new command instantly stops current speech ────────────────
+    // Guarantee TTS is dead before acting on any command
     tts.cancel();
 
     switch (cmd) {
-      // ── Playback ─────────────────────────────────────────────────────────────
       case 'PLAY':
         setIsPlaying(true);
         isPlayingRef.current = true;
@@ -139,32 +130,27 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
 
       case 'STOP':
       case 'PAUSE':
-        // Speech already cancelled above; just stop the play state.
         setIsPlaying(false);
         isPlayingRef.current = false;
         break;
 
       case 'RESUME':
-        // Restart speech for the current step (cancel already killed it).
         setIsPlaying(true);
         isPlayingRef.current = true;
         speakStepRef.current(currentStepRef.current);
         break;
 
       case 'REPEAT':
-        // Always speak the current step, keep play state unchanged.
         isPlayingRef.current = wasPlaying;
         setIsPlaying(wasPlaying);
         speakStepRef.current(currentStepRef.current);
         break;
 
-      // ── Navigation ───────────────────────────────────────────────────────────
       case 'NEXT': {
         const next = currentStepRef.current + 1;
         if (r && next < r.steps.length) {
           setCurrentStep(next);
           currentStepRef.current = next;
-          // Keep playing if we were playing
           isPlayingRef.current = wasPlaying;
           setIsPlaying(wasPlaying);
           if (wasPlaying) speakStepRef.current(next);
@@ -185,7 +171,6 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
       }
 
       case 'GOTO': {
-        // "Go to step five" — always reads the target step aloud
         if (payload && r && payload >= 1 && payload <= r.steps.length) {
           const idx = payload - 1;
           setCurrentStep(idx);
@@ -197,47 +182,59 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
         break;
       }
 
-      // ── UI ───────────────────────────────────────────────────────────────────
       case 'SHOW_INGREDIENTS': setTab('Ingredients'); break;
       case 'SHOW_CHAT':        setTab('Ask AI');      break;
       case 'SHOW_STEPS':       setTab('Steps');       break;
     }
   }, [tts]);
 
-  // ── Tap-to-command: pause TTS, listen once, resume if nothing heard ──────────
+  // Called the instant a stop/wake keyword appears in an interim result —
+  // fires BEFORE the final command result so TTS stops with zero noticeable lag.
+  const handleInstantStop = useCallback(() => {
+    tts.cancel();
+    setIsPlaying(false);
+    isPlayingRef.current = false;
+  }, [tts]);
+
+  // Nothing recognised after the 6s command window — resume TTS if it was playing.
   const handleNoMatch = useCallback(() => {
-    // Nothing recognised — restore TTS if it was playing before the tap
     if (isPlayingRef.current) {
       speakStepRef.current(currentStepRef.current);
     }
   }, []);
 
   const voice = useSpeechRecognition({
-    onCommand: handleCommand,
-    onNoMatch:  handleNoMatch,
+    onCommand:     handleCommand,
+    onInstantStop: handleInstantStop,
+    onNoMatch:     handleNoMatch,
     language,
   });
 
-  /**
-   * Mic button handler.
-   * 1. Immediately stops TTS so the mic doesn't pick up the widget's own voice.
-   * 2. Starts a single-command recognition session.
-   * 3. If a command fires → handleCommand executes it.
-   * 4. If nothing heard after 6s → handleNoMatch resumes TTS.
-   */
+  // ── Start always-on wake-word listener when widget opens, stop when it closes
+  useEffect(() => {
+    if (open && voice.supported) {
+      voice.startListening();
+    }
+    return () => {
+      voice.stopListening();
+    };
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Mic button: manual tap-to-command override ───────────────────────────────
   const handleMicTap = useCallback(() => {
-    if (voice.listening) {
+    if (voice.commanded) {
+      // Already in a command session — cancel it and resume TTS if needed
       voice.abort();
-      // Restore TTS if it was playing
       if (isPlayingRef.current) speakStepRef.current(currentStepRef.current);
       return;
     }
-    // Hard-stop TTS immediately so mic doesn't hear the widget reading
+    // Stop TTS so the mic doesn't hear the widget's own voice
     tts.cancel();
+    // Pause the wake loop and start a dedicated command session
     voice.listen();
   }, [tts, voice]);
 
-  // ── Positioning ───────────────────────────────────────────────────────────────
+  // ── Positioning / theme ───────────────────────────────────────────────────────
   const positionClass = {
     'bottom-right':  'bottom-5 right-5',
     'bottom-left':   'bottom-5 left-5',
@@ -248,11 +245,11 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
     ? 'absolute bottom-4 right-4 z-50'
     : `fixed ${positionClass} z-[9999]`;
 
-  const isDark = theme === 'dark';
-  const panelBg     = isDark ? 'bg-gray-900 text-white'      : 'bg-white text-gray-900';
-  const panelBorder = isDark ? 'border-white/10'             : 'border-gray-200';
-  const tabBarBg    = isDark ? 'bg-white/8'                  : 'bg-gray-200';
-  const tabActive   = isDark ? 'bg-white/15 text-white'      : 'bg-white text-gray-900 shadow-sm';
+  const isDark      = theme === 'dark';
+  const panelBg     = isDark ? 'bg-gray-900 text-white'         : 'bg-white text-gray-900';
+  const panelBorder = isDark ? 'border-white/10'                : 'border-gray-200';
+  const tabBarBg    = isDark ? 'bg-white/8'                     : 'bg-gray-200';
+  const tabActive   = isDark ? 'bg-white/15 text-white'         : 'bg-white text-gray-900 shadow-sm';
   const tabInactive = isDark ? 'text-gray-400 hover:text-white' : 'text-gray-500 hover:text-gray-800';
 
   return (
@@ -293,22 +290,35 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
                 )}
               </div>
             </div>
+
             <div className="flex items-center gap-1">
-              {/* Tap-to-command mic button */}
+              {/* Mic button — shows wake/command state, tap for manual command */}
               {voice.supported && (
                 <button
                   onClick={handleMicTap}
                   className={clsx(
-                    'w-7 h-7 rounded-full flex items-center justify-center transition-all',
-                    voice.listening
-                      ? 'bg-white/90 ring-2 ring-white/50 scale-110'
-                      : 'bg-white/10 hover:bg-white/20'
+                    'w-7 h-7 rounded-full flex items-center justify-center transition-all duration-200',
+                    voice.commanded
+                      ? 'bg-white/90 ring-2 ring-white/50 scale-110'   // active command session
+                      : voice.awake
+                      ? 'bg-white/20 hover:bg-white/30'                 // background wake listening
+                      : 'bg-white/10 hover:bg-white/20'                 // idle
                   )}
-                  title={voice.listening ? 'Listening… (tap to cancel)' : 'Tap to give a voice command'}
+                  title={
+                    voice.commanded ? 'Listening for command… (tap to cancel)' :
+                    voice.awake     ? 'Say "Chef" or tap to give a command' :
+                                      'Tap to give a voice command'
+                  }
                 >
-                  <MicIcon size={14} listening={voice.listening} primaryColor={primaryColor} />
+                  <MicIcon
+                    size={14}
+                    active={voice.commanded}
+                    awake={voice.awake}
+                    primaryColor={primaryColor}
+                  />
                 </button>
               )}
+
               <button
                 onClick={handleClose}
                 className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center ml-1"
@@ -372,8 +382,8 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
             )}
           </div>
 
-          {/* Voice status bar */}
-          {voice.listening && (
+          {/* Voice status — shown during active command session */}
+          {voice.commanded && (
             <VoiceStatus
               transcript={voice.transcript}
               lastCommand={voice.lastCommand}
@@ -387,7 +397,10 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
             'px-3 py-2 text-center shrink-0 border-t text-[10px]',
             isDark ? 'border-white/5 text-gray-600' : 'border-gray-100 text-gray-400'
           )}>
-            Powered by SousChef · Claude AI
+            {voice.awake
+              ? <span style={{ color: primaryColor }} className="font-medium">Say "Chef" to give a command</span>
+              : 'Powered by SousChef · Claude AI'
+            }
           </div>
         </div>
       )}
@@ -395,7 +408,7 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
   );
 }
 
-// ── Inline SVG icons (avoids lucide bundle overhead in embedded widget) ────────
+// ── Icons ──────────────────────────────────────────────────────────────────────
 function ChefHatIcon({ size = 24 }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
@@ -406,16 +419,18 @@ function ChefHatIcon({ size = 24 }) {
   );
 }
 
-function MicIcon({ size = 24, listening = false, primaryColor = '#f97316' }) {
-  const stroke = listening ? primaryColor : 'white';
+function MicIcon({ size = 24, active = false, awake = false, primaryColor = '#f97316' }) {
+  const stroke = active ? primaryColor : 'white';
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none"
+    <svg
+      width={size} height={size} viewBox="0 0 24 24" fill="none"
       stroke={stroke} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"
-      style={listening ? { filter: `drop-shadow(0 0 3px ${primaryColor})` } : {}}>
+      style={active ? { filter: `drop-shadow(0 0 4px ${primaryColor})` } : {}}
+    >
       <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
       <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
       <line x1="12" y1="19" x2="12" y2="23" />
-      <line x1="8" y1="23" x2="16" y2="23" />
+      <line x1="8"  y1="23" x2="16" y2="23" />
     </svg>
   );
 }
