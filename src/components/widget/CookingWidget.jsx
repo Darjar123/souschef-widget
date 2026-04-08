@@ -37,6 +37,9 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
   useEffect(() => { currentStepRef.current = currentStep; }, [currentStep]);
 
   // ── Core speak function — index-based, drives auto-advance via onEnd ─────────
+  // Saved by handleInstantStop so handleCommand knows to resume after wake-word flow
+  const wasPlayingBeforeWakeRef = useRef(false);
+
   const speakStepRef = useRef(null);
   speakStepRef.current = (index) => {
     const r = recipeRef.current;
@@ -115,8 +118,11 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
   // Called for every matched final command. TTS is already stopped by
   // onInstantStop before this fires for stop/pause/wake-word commands.
   const handleCommand = useCallback(({ cmd, payload }) => {
-    const r        = recipeRef.current;
-    const wasPlaying = isPlayingRef.current;
+    const r = recipeRef.current;
+    // After a wake-word flow, isPlayingRef is already false (cleared by handleInstantStop).
+    // Use the value saved at that moment; fall back to current value for mic-tap path.
+    const wasPlaying = wasPlayingBeforeWakeRef.current || isPlayingRef.current;
+    wasPlayingBeforeWakeRef.current = false;
 
     // Guarantee TTS is dead before acting on any command
     tts.cancel();
@@ -191,6 +197,9 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
   // Called the instant a stop/wake keyword appears in an interim result —
   // fires BEFORE the final command result so TTS stops with zero noticeable lag.
   const handleInstantStop = useCallback(() => {
+    // Save playing state BEFORE clearing it — handleCommand reads this after
+    // a wake-word flow so it knows whether to resume after the command.
+    wasPlayingBeforeWakeRef.current = isPlayingRef.current;
     tts.cancel();
     setIsPlaying(false);
     isPlayingRef.current = false;
@@ -210,15 +219,15 @@ export default function CookingWidget({ config = {}, recipe, previewMode = false
     language,
   });
 
-  // ── Start always-on wake-word listener when widget opens, stop when it closes
+  // ── Start always-on wake-word listener as soon as the widget loads
   useEffect(() => {
-    if (open && voice.supported) {
+    if (voice.supported) {
       voice.startListening();
     }
     return () => {
       voice.stopListening();
     };
-  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Mic button: manual tap-to-command override ───────────────────────────────
   const handleMicTap = useCallback(() => {

@@ -31,7 +31,7 @@ function parseStepNumber(raw) {
 // ─── Command patterns ─────────────────────────────────────────────────────────
 const COMMAND_PATTERNS = [
   { re: /\b(play|start|begin|let'?s? cook|resume cooking)\b/i,           cmd: 'PLAY'             },
-  { re: /\b(stop|chef)\b/i,                                               cmd: 'STOP'             },
+  { re: /\bstop\b/i,                                                       cmd: 'STOP'             },
   { re: /\b(pause|wait|hold on|hold)\b/i,                                 cmd: 'PAUSE'            },
   { re: /\b(resume|continue|keep going|unpause)\b/i,                      cmd: 'RESUME'           },
   { re: /\b(repeat|again|say that again|what did you say|come again)\b/i, cmd: 'REPEAT'           },
@@ -43,9 +43,12 @@ const COMMAND_PATTERNS = [
   { re: /\b(next( step)?|forward|skip( ahead)?)\b/i,                     cmd: 'NEXT'             },
   { re: /\b(back(wards?)?|previous( step)?|go back|last step)\b/i,       cmd: 'PREV'             },
   { re: /\b(ingredients?|what do i need|show ingredients)\b/i,            cmd: 'SHOW_INGREDIENTS' },
-  { re: /\b(ask|question|chat|hey (chef|sous|ai))\b/i,                   cmd: 'SHOW_CHAT'        },
+  { re: /\b(ask|question|chat|hey (sous|ai))\b/i,                        cmd: 'SHOW_CHAT'        },
   { re: /\b(show steps?|back to steps?|instructions?)\b/i,               cmd: 'SHOW_STEPS'       },
 ];
+
+// Wake word — "chef" / "hey chef" — transitions to command session (Alexa model)
+const WAKE_RE = /\b(hey\s+)?chef\b/i;
 
 // Keywords that should kill TTS the instant they appear in an interim transcript
 const INSTANT_STOP_RE = /\b(chef|stop|pause|hold)\b/i;
@@ -190,10 +193,17 @@ export default function useSpeechRecognition({
         return;
       }
 
-      // ── Final: try to match a command ────────────────────────────────────────
+      // ── Final: wake word → open command session (Alexa model) ──────────────
+      if (WAKE_RE.test(text)) {
+        rec.abort();
+        // wakeActiveRef stays true so the wake loop restarts after the command
+        startCommandRecognition();
+        return;
+      }
+
+      // ── Final: direct command in the wake loop (e.g. "stop", "next") ────────
       const matched = matchCommand(text);
       if (matched) {
-        // Stop the wake loop and handle via command path
         rec.abort();
         wakeActiveRef.current = false;
         setLastCommand(matched.cmd);
